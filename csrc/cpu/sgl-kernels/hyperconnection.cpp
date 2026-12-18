@@ -191,3 +191,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_gated_residual_mix_cpu(
       down.narrow(1, lowrank, num_injection).contiguous();
   return {combined, block_input, new_injection};
 }
+
+// fp32 x @ w.T for one rank's partial of a projection that is all-reduced
+// across ranks, so the partials are not rounded to bf16 before the sum.
+at::Tensor hc_packed_linear_fp32_cpu(const at::Tensor& x,
+                                     const at::Tensor& packed_weight) {
+  CHECK_INPUT(x);
+  CHECK_INPUT(packed_weight);
+  CHECK_DIM(2, x);
+  CHECK_DIM(2, packed_weight);
+  TORCH_CHECK(x.scalar_type() == at::kBFloat16 &&
+                  packed_weight.scalar_type() == at::kBFloat16,
+              "x and packed_weight must be bfloat16");
+  CHECK_EQ(x.size(1), packed_weight.size(1));
+  return project(x, packed_weight, at::kFloat);
+}

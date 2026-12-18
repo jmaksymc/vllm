@@ -28,6 +28,9 @@ inline void store_bf16x16(at::BFloat16* p, __m512 v) {
                       (__m256i)_mm512_cvtneps_pbh(v));
 }
 
+inline void store_x16(at::BFloat16* p, __m512 v) { store_bf16x16(p, v); }
+inline void store_x16(float* p, __m512 v) { _mm512_storeu_ps(p, v); }
+
 // convert_weight_packed stores w[N, K] as 32-column blocks, each
 // [K / 2][block_n][2] with block_n = min(32, N - block start).
 inline const at::BFloat16* packed_block(const at::BFloat16* w, int64_t n,
@@ -45,7 +48,8 @@ inline int64_t num_k_splits(int64_t tasks, int64_t k, int64_t min_split_k) {
 }
 
 // Sum the FP32 partial results of each K split into out.
-inline void reduce_splits(const float* partial, at::BFloat16* out, int64_t rows,
+template <typename out_t>
+inline void reduce_splits(const float* partial, out_t* out, int64_t rows,
                           int64_t n, int64_t splits) {
   at::parallel_for(0, rows * n / 16, 64, [&](int64_t begin, int64_t end) {
     for (int64_t i = begin * 16; i < end * 16; i += 16) {
@@ -54,14 +58,15 @@ inline void reduce_splits(const float* partial, at::BFloat16* out, int64_t rows,
         sum =
             _mm512_add_ps(sum, _mm512_loadu_ps(partial + split * rows * n + i));
       }
-      store_bf16x16(out + i, sum);
+      store_x16(out + i, sum);
     }
   });
 }
 
 // out[0, :] = x[0, :] @ w.T: one dot-product instruction per 16 outputs.
-inline void gemv(const at::BFloat16* x, const at::BFloat16* w,
-                 at::BFloat16* out, int64_t n, int64_t k) {
+template <typename out_t>
+inline void gemv(const at::BFloat16* x, const at::BFloat16* w, out_t* out,
+                 int64_t n, int64_t k) {
   const int64_t blocks = at::divup(n, block_size_n());
   const int64_t pairs = k / 2;
   const int64_t split_pairs =
@@ -96,7 +101,7 @@ inline void gemv(const at::BFloat16* x, const at::BFloat16* w,
       for (int64_t half = 0; half < block_n / 16; ++half) {
         const __m512 acc = half == 0 ? acc0 : acc1;
         if (splits == 1) {
-          store_bf16x16(out + col + half * 16, acc);
+          store_x16(out + col + half * 16, acc);
         } else {
           _mm512_storeu_ps(partial + split * n + col + half * 16, acc);
         }
@@ -110,8 +115,9 @@ inline void gemv(const at::BFloat16* x, const at::BFloat16* w,
 
 // out = x @ w.T with one AMX brgemm per (column block, K split, row block).
 // Row blocks are innermost so a thread reuses each weight block from cache.
-inline void gemm(const at::BFloat16* x, const at::BFloat16* w,
-                 at::BFloat16* out, int64_t rows, int64_t n, int64_t k) {
+template <typename out_t>
+inline void gemm(const at::BFloat16* x, const at::BFloat16* w, out_t* out,
+                 int64_t rows, int64_t n, int64_t k) {
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
   const int64_t mb = at::divup(rows, BLOCK_M);
@@ -146,7 +152,7 @@ inline void gemm(const at::BFloat16* x, const at::BFloat16* w,
           const __m512 v = _mm512_loadu_ps(tile + m * BLOCK_N + c);
           const int64_t offset = (m0 + m) * n + n0 + c;
           if (splits == 1) {
-            store_bf16x16(out + offset, v);
+            store_x16(out + offset, v);
           } else {
             _mm512_storeu_ps(partial + split * rows * n + offset, v);
           }
@@ -160,19 +166,26 @@ inline void gemm(const at::BFloat16* x, const at::BFloat16* w,
   }
 }
 
-inline at::Tensor project(const at::Tensor& x,
-                          const at::Tensor& packed_weight) {
+// out = x @ w.T in bf16, or in fp32 when the caller reduces it further.
+inline at::Tensor project(const at::Tensor& x, const at::Tensor& packed_weight,
+                          at::ScalarType out_dtype = at::kBFloat16) {
   const int64_t rows = x.size(0);
   const int64_t n = packed_weight.size(0);
   const int64_t k = packed_weight.size(1);
-  at::Tensor out = at::empty({rows, n}, x.options());
+  at::Tensor out = at::empty({rows, n}, x.options().dtype(out_dtype));
   const auto* x_ptr = x.data_ptr<at::BFloat16>();
   const auto* w_ptr = packed_weight.data_ptr<at::BFloat16>();
-  auto* out_ptr = out.data_ptr<at::BFloat16>();
-  if (rows <= kMaxGemvRows) {
-    gemv(x_ptr, w_ptr, out_ptr, n, k);
+  auto run = [&](auto* out_ptr) {
+    if (rows <= kMaxGemvRows) {
+      gemv(x_ptr, w_ptr, out_ptr, n, k);
+    } else {
+      gemm(x_ptr, w_ptr, out_ptr, rows, n, k);
+    }
+  };
+  if (out_dtype == at::kFloat) {
+    run(out.data_ptr<float>());
   } else {
-    gemm(x_ptr, w_ptr, out_ptr, rows, n, k);
+    run(out.data_ptr<at::BFloat16>());
   }
   return out;
 }

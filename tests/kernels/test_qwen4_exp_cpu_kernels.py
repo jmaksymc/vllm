@@ -3,6 +3,7 @@
 """CPU kernel and operator parity tests for the Qwen4Exp CPU backend."""
 
 import math
+import os
 from itertools import accumulate
 
 import pytest
@@ -19,6 +20,7 @@ from tests.models.qwen4_exp.test_ple import (
     _short_conv_dilated_dispatch_pytorch,
 )
 from vllm import _cpu_ops as cpu_ops
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
 )
@@ -113,6 +115,7 @@ def _make_gated_residual(
     fused: bool,
     hs: int = 256,
     lowrank: int = 32,
+    stream_parallel: bool = False,
 ) -> GatedResidual:
     """Same weights for every call with the same arguments; fused modules pack
     their projections for the C++ kernel and free the plain weights."""
@@ -125,7 +128,7 @@ def _make_gated_residual(
         rms_norm_eps=EPS,
         params_dtype=torch.bfloat16,
     )
-    gr = GatedResidual(cfg, use_combine=use_combine)
+    gr = GatedResidual(cfg, use_combine=use_combine, stream_parallel=stream_parallel)
     generator = torch.Generator().manual_seed(0)
     with torch.no_grad():
         for p in gr.parameters():
@@ -190,6 +193,55 @@ def test_gated_residual_eager_and_compiled_parity(
 
 
 @requires_fused_hc
+def _hc_stream_parallel_worker(rank: int, port: int) -> None:
+    from tests.utils import init_test_distributed_environment
+    from vllm.distributed import cleanup_dist_env_and_memory
+
+    torch.set_num_threads(2)
+    os.environ["VLLM_DIST_IDENT"] = f"qwen4-hc-{port}"
+    init_test_distributed_environment(4, 1, rank, str(port), local_rank=rank)
+    try:
+        ref = _make_gated_residual(True, use_combine=True, fused=True)
+        stream = _make_gated_residual(
+            True, use_combine=True, fused=True, stream_parallel=True
+        )
+        hs = ref.hidden_size
+        own = slice(rank * hs, (rank + 1) * hs)
+        for num_tokens in (1, 16, 200):
+            generator = torch.Generator().manual_seed(num_tokens)
+            hidden = torch.randn(num_tokens, 4 * hs, generator=generator).bfloat16()
+            block = torch.randn(num_tokens, hs, generator=generator).bfloat16()
+            inj = torch.randn(num_tokens, 4, generator=generator).bfloat16()
+
+            _, ref_in, ref_inj = ref.mix(hidden)
+            _, out_in, out_inj = stream.mix(hidden[:, own].contiguous())
+            torch.testing.assert_close(out_in, ref_in)
+            torch.testing.assert_close(out_inj, ref_inj)
+
+            ref_comb, ref_in, ref_inj = ref.combine_and_mix(hidden, block, inj)
+            out_comb, out_in, out_inj = stream.combine_and_mix(
+                hidden[:, own].contiguous(), block, inj
+            )
+            torch.testing.assert_close(out_comb, ref_comb[:, own])
+            torch.testing.assert_close(out_in, ref_in)
+            torch.testing.assert_close(out_inj, ref_inj)
+    finally:
+        cleanup_dist_env_and_memory()
+
+
+@requires_fused_hc
+def test_gated_residual_stream_parallel_matches_replicated() -> None:
+    """With TP size equal to hc_count each rank keeps one hyper-connection stream
+    and the sums over streams become all-reduces; every rank must reproduce the
+    replicated module's outputs for its stream (decode GEMV and prefill GEMM
+    row counts)."""
+    from vllm.utils.network_utils import get_open_port
+
+    torch.multiprocessing.spawn(
+        _hc_stream_parallel_worker, args=(get_open_port(),), nprocs=4
+    )
+
+
 @pytest.mark.parametrize("use_combine", [True, False], ids=["layer", "final-mixer"])
 def test_fused_gated_residual_mix_matches_torch(dist_init: None, use_combine: bool):
     """`mix` without a pending block output (first layer, final mixer) keeps the
@@ -989,10 +1041,121 @@ def test_qsa_select_paged_blocks_cpu_parity(indexer_dtype: torch.dtype) -> None:
         )
 
 
+requires_qwen4_indexer_ops = pytest.mark.skipif(
+    not (
+        torch.cpu._is_amx_tile_supported()
+        and hasattr(torch.ops._C, "qsa_indexer_select_cpu")
+        and hasattr(torch.ops._C, "qsa_indexer_norm_rope_cpu")
+    ),
+    reason="Qwen4 indexer CPU kernels are not available in this build",
+)
+
+
+@requires_qwen4_indexer_ops
+@pytest.mark.parametrize(
+    ("seq_lens", "rows_per_req"),
+    [([1024, 2048, 3600], 1), ([4096, 9000], 3), ([2600], 600)],
+    ids=["decode", "mtp", "prefill"],
+)
+def test_qsa_indexer_select_cpu_matches_paged_select(
+    seq_lens: list[int], rows_per_req: int
+) -> None:
+    """The streaming select kernel must pick the same blocks as the logits +
+    top-k path it replaces, including rows with fewer visible blocks than k."""
+    torch.manual_seed(5)
+    page_size, compress_ratio, token_topk = 288, 4, 2048
+    num_heads, head_dim = 4, 128
+    pages_per_req = math.ceil(max(seq_lens) // compress_ratio / page_size)
+    num_pages = pages_per_req * len(seq_lens) + 2
+    k_cache = torch.randn(num_pages, page_size, 1, head_dim, dtype=torch.bfloat16)
+    page_table = torch.randperm(num_pages)[: pages_per_req * len(seq_lens)]
+    page_table = page_table.view(len(seq_lens), -1).int()
+    token_to_req = torch.arange(len(seq_lens)).repeat_interleave(rows_per_req).int()
+    query_positions = torch.cat(
+        [torch.arange(n - rows_per_req, n) for n in seq_lens]
+    ).to(torch.int64)
+    visible = ((query_positions + 1) // compress_ratio).int()
+    q = torch.randn(len(token_to_req), num_heads, head_dim, dtype=torch.bfloat16)
+
+    expected = qsa_select_paged_blocks(
+        q,
+        k_cache,
+        page_table,
+        token_to_req,
+        query_positions,
+        torch.tensor(seq_lens, dtype=torch.int32),
+        token_topk=token_topk,
+        compress_ratio=compress_ratio,
+        visible_blocks=visible,
+    )
+    actual = torch.empty_like(expected)
+    torch.ops._C.qsa_indexer_select_cpu(
+        q, k_cache, page_table, token_to_req, visible, actual.shape[1], actual
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@requires_qwen4_indexer_ops
+@pytest.mark.parametrize("rope_kind", ["1d", "mrope_interleaved"])
+def test_qsa_indexer_norm_rope_cpu_matches_norm_then_rope(
+    default_vllm_config: None, rope_kind: str
+) -> None:
+    """The fused indexer norm + RoPE op must match GemmaRMSNorm followed by
+    `apply_qsa_rope`. Non-interleaved MRoPE stays on the unfused path."""
+    del default_vllm_config
+    torch.manual_seed(3)
+    num_tokens, num_heads, head_dim, rotary_dim = 37, 4, 128, 32
+    if rope_kind == "1d":
+        rope = RotaryEmbedding(
+            head_dim, rotary_dim, 4096, 10000.0, True, torch.bfloat16
+        )
+        positions = torch.randint(0, 4096, (num_tokens,))
+    else:
+        rope = MRotaryEmbedding(
+            head_size=head_dim,
+            rotary_dim=rotary_dim,
+            max_position_embeddings=4096,
+            base=10000.0,
+            is_neox_style=True,
+            dtype=torch.bfloat16,
+            mrope_section=[6, 5, 5],
+            mrope_interleaved=rope_kind == "mrope_interleaved",
+            positions_factor=1,
+        )
+        positions = torch.randint(0, 4096, (3, num_tokens))
+    norm = GemmaRMSNorm(head_dim, eps=1e-6).to(torch.bfloat16)
+    with torch.no_grad():
+        norm.weight.copy_(torch.randn(head_dim) * 0.1)
+    x = torch.randn(num_tokens, num_heads, head_dim, dtype=torch.bfloat16)
+
+    normed = norm.forward_native(x.reshape(-1, head_dim)).reshape_as(x)
+    expected = apply_qsa_rope(rope, positions, normed)
+    actual = torch.empty_like(x)
+    torch.ops._C.qsa_indexer_norm_rope_cpu(
+        x,
+        norm.weight,
+        norm.variance_epsilon,
+        positions,
+        rope._match_cos_sin_cache_dtype(x),
+        [6, 5, 5] if rope_kind != "1d" else [],
+        rotary_dim,
+        actual,
+    )
+    torch.testing.assert_close(actual, expected)
+
+
 @requires_amx_qsa
-@pytest.mark.parametrize("group_size", [8, 12], ids=["qwen4_g8", "qwen38_g12"])
+@pytest.mark.parametrize(
+    "group_size", [4, 8, 12], ids=["qwen4_tp4_g4", "qwen4_g8", "qwen38_g12"]
+)
 @pytest.mark.parametrize("seq_len", [64, 2049], ids=lambda n: f"seq{n}")
-def test_qsa_sparse_attention_cpu_amx_parity(group_size: int, seq_len: int) -> None:
+@pytest.mark.parametrize("contiguous", [False, True], ids=["scattered", "chunk"])
+def test_qsa_sparse_attention_cpu_amx_parity(
+    group_size: int, seq_len: int, contiguous: bool
+) -> None:
+    """`contiguous` is a prefill chunk: consecutive positions of one request,
+    with few enough threads that the kernel runs one task per (token, KV head)
+    and groups the rows of consecutive tokens that share blocks."""
     torch.manual_seed(17 + group_size + seq_len)
     num_kv_heads, head_dim = 2, 256
     num_heads = num_kv_heads * group_size
@@ -1010,9 +1173,13 @@ def test_qsa_sparse_attention_cpu_amx_parity(group_size: int, seq_len: int) -> N
     slot_mapping = torch.arange(seq_len, dtype=torch.int64)
     impl.do_kv_cache_update(torch.nn.Module(), k_all, v_all, kv_cache, slot_mapping)
 
-    q_positions = torch.tensor(
-        sorted({0, min(5, seq_len - 1), seq_len // 2, seq_len - 1}), dtype=torch.int64
-    )
+    if contiguous:
+        q_positions = torch.arange(max(0, seq_len - 64), seq_len, dtype=torch.int64)
+    else:
+        q_positions = torch.tensor(
+            sorted({0, min(5, seq_len - 1), seq_len // 2, seq_len - 1}),
+            dtype=torch.int64,
+        )
     num_q = q_positions.numel()
     query = torch.randn(num_q, num_heads, head_dim, dtype=torch.bfloat16)
     token_to_req = torch.zeros(num_q, dtype=torch.int32)
@@ -1037,18 +1204,24 @@ def test_qsa_sparse_attention_cpu_amx_parity(group_size: int, seq_len: int) -> N
         max_seq_len=seq_len,
         seq_lens=seq_lens,
     )
-    impl.forward_sparse_amx(
-        torch.nn.Module(),
-        query,
-        kv_cache,
-        meta,
-        actual,
-        block_indices=block_indices,
-        token_to_req=token_to_req,
-        query_positions=q_positions,
-        seq_lens=seq_lens,
-        compress_ratio=compress_ratio,
-    )
+    num_threads = torch.get_num_threads()
+    if contiguous:
+        torch.set_num_threads(min(num_threads, 4))
+    try:
+        impl.forward_sparse_amx(
+            torch.nn.Module(),
+            query,
+            kv_cache,
+            meta,
+            actual,
+            block_indices=block_indices,
+            token_to_req=token_to_req,
+            query_positions=q_positions,
+            seq_lens=seq_lens,
+            compress_ratio=compress_ratio,
+        )
+    finally:
+        torch.set_num_threads(num_threads)
 
     scale = head_dim**-0.5
     k_rep = k_all.repeat_interleave(group_size, dim=1).float()

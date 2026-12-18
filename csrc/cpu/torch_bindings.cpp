@@ -210,6 +210,19 @@ void topk_transform_512_cpu(at::Tensor& scores, at::Tensor& seq_lens,
                             int64_t page_size,
                             const std::optional<at::Tensor>& out_raw_indices);
 
+void qsa_indexer_norm_rope_cpu(const at::Tensor& x,
+                               const at::Tensor& norm_weight, double eps,
+                               const at::Tensor& positions,
+                               const at::Tensor& cos_sin_cache,
+                               at::IntArrayRef mrope_section,
+                               int64_t rotary_dim, at::Tensor& out);
+
+void qsa_indexer_select_cpu(const at::Tensor& q, const at::Tensor& k_cache,
+                            const at::Tensor& block_table,
+                            const at::Tensor& token_to_req,
+                            const at::Tensor& visible_blocks, int64_t topk,
+                            at::Tensor& out);
+
 void qsa_sparse_attention_cpu(
     const at::Tensor& query, const at::Tensor& key_cache,
     const at::Tensor& value_cache, const at::Tensor& block_indices,
@@ -225,6 +238,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_gated_residual_mix_cpu(
     const std::optional<at::Tensor>& injection, const at::Tensor& norm_weight,
     const at::Tensor& packed_down_weight, const at::Tensor& packed_up_weight,
     int64_t hc_count, int64_t lowrank, double eps, int64_t num_injection);
+
+at::Tensor hc_packed_linear_fp32_cpu(const at::Tensor& x,
+                                     const at::Tensor& packed_weight);
 
 at::Tensor qwen_moe_cpu(const at::Tensor& x, const at::Tensor& router_weight,
                         at::Tensor& w13, at::Tensor& w2,
@@ -999,6 +1015,24 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "(Tensor, Tensor, Tensor)");
   ops.impl("hc_gated_residual_mix_cpu", torch::kCPU,
            &hc_gated_residual_mix_cpu);
+
+  ops.def(
+      "hc_packed_linear_fp32_cpu(Tensor x, Tensor packed_weight) -> Tensor");
+  ops.impl("hc_packed_linear_fp32_cpu", torch::kCPU,
+           &hc_packed_linear_fp32_cpu);
+
+  ops.def(
+      "qsa_indexer_norm_rope_cpu(Tensor x, Tensor norm_weight, float eps, "
+      "Tensor positions, Tensor cos_sin_cache, int[] mrope_section, "
+      "int rotary_dim, Tensor(a!) out) -> ()");
+  ops.impl("qsa_indexer_norm_rope_cpu", torch::kCPU,
+           &qsa_indexer_norm_rope_cpu);
+
+  ops.def(
+      "qsa_indexer_select_cpu(Tensor q, Tensor k_cache, Tensor block_table, "
+      "Tensor token_to_req, Tensor visible_blocks, int topk, Tensor(a!) out) "
+      "-> ()");
+  ops.impl("qsa_indexer_select_cpu", torch::kCPU, &qsa_indexer_select_cpu);
 
   ops.def(
       "gdn_forward_cpu(Tensor mixed_qkvz, Tensor ba, Tensor(a!) conv_cache, "

@@ -74,24 +74,26 @@ inline __m512 exp_ps_avx512(__m512 x) {
 
 // Compute online softmax on logits_buf[m, 32] (only first `n_tokens` columns
 // valid), rescale acc_out[m, head_dim], and pack BF16 probs into p_bf16[m, 32].
-inline void online_softmax_and_pack_p(int32_t m, int32_t n_tokens,
-                                      int64_t head_dim, float scale,
-                                      const float* __restrict__ logits_buf,
-                                      float* __restrict__ running_max,
-                                      float* __restrict__ running_sum,
-                                      float* __restrict__ acc_out,
-                                      at::BFloat16* __restrict__ p_bf16) {
+// `row_masks` (optional, one 32-bit column mask per row) further restricts the
+// columns each row sees.
+inline void online_softmax_and_pack_p(
+    int32_t m, int32_t n_tokens, int64_t head_dim, float scale,
+    const float* __restrict__ logits_buf, float* __restrict__ running_max,
+    float* __restrict__ running_sum, float* __restrict__ acc_out,
+    at::BFloat16* __restrict__ p_bf16, const uint32_t* row_masks = nullptr) {
   const __m512 v_scale = _mm512_set1_ps(scale);
   const __m512 v_neg_inf =
       _mm512_set1_ps(-std::numeric_limits<float>::infinity());
   const __m512 v_clamp_low = _mm512_set1_ps(-88.0f);
 
-  const uint32_t mask_all =
+  const uint32_t valid_cols =
       n_tokens >= 32 ? 0xFFFFFFFFu : ((1u << n_tokens) - 1u);
-  const __mmask16 mask0 = static_cast<__mmask16>(mask_all & 0xFFFFu);
-  const __mmask16 mask1 = static_cast<__mmask16>((mask_all >> 16) & 0xFFFFu);
 
   for (int32_t r = 0; r < m; ++r) {
+    const uint32_t mask_all =
+        row_masks != nullptr ? valid_cols & row_masks[r] : valid_cols;
+    const __mmask16 mask0 = static_cast<__mmask16>(mask_all & 0xFFFFu);
+    const __mmask16 mask1 = static_cast<__mmask16>((mask_all >> 16) & 0xFFFFu);
     const float* row_logits = logits_buf + r * 32;
     __m512 l0 = _mm512_mask_mul_ps(v_neg_inf, mask0,
                                    _mm512_loadu_ps(row_logits), v_scale);
@@ -180,7 +182,7 @@ inline void amx_qk_and_softmax(
     const int32_t* __restrict__ k_tile_0, const int32_t* __restrict__ k_tile_1,
     float* __restrict__ logits_buf, float* __restrict__ running_max,
     float* __restrict__ running_sum, float* __restrict__ acc_out,
-    at::BFloat16* __restrict__ p_bf16) {
+    at::BFloat16* __restrict__ p_bf16, const uint32_t* row_masks = nullptr) {
   const int64_t hd_tiles32 = head_dim / 32;
   _tile_zero(3);
   if (has_right) {
@@ -203,7 +205,8 @@ inline void amx_qk_and_softmax(
     _tile_stored(3, logits_buf, 32 * sizeof(float));
   }
   online_softmax_and_pack_p(m, n_valid, head_dim, scale, logits_buf,
-                            running_max, running_sum, acc_out, p_bf16);
+                            running_max, running_sum, acc_out, p_bf16,
+                            row_masks);
 }
 
 inline void amx_pv_pair_accum(float* __restrict__ acc_out, int64_t strip,
@@ -232,7 +235,7 @@ inline void run_block4_tile(
     float* __restrict__ logits_buf, at::BFloat16* __restrict__ p_bf16,
     at::BFloat16* __restrict__ v_tile_0, at::BFloat16* __restrict__ v_tile_1,
     float* __restrict__ running_max, float* __restrict__ running_sum,
-    float* __restrict__ acc_out) {
+    float* __restrict__ acc_out, const uint32_t* row_masks = nullptr) {
   const int64_t hd_pairs = head_dim / 2;
   const int64_t k_group_i32_stride = 16 * hd_pairs;
 
@@ -257,7 +260,7 @@ inline void run_block4_tile(
 
   amx_qk_and_softmax(m, n_blocks * 4, head_dim, has_right, scale, q_buf,
                      k_tile_0, k_tile_1, logits_buf, running_max, running_sum,
-                     acc_out, p_bf16);
+                     acc_out, p_bf16, row_masks);
 
   _tile_loadd(0, p_bf16, 64);
   const int64_t v_strip_stride = block_size * 16;
@@ -298,7 +301,7 @@ inline void run_token_tile(
     float* __restrict__ logits_buf, at::BFloat16* __restrict__ p_bf16,
     at::BFloat16* __restrict__ v_tile_0, at::BFloat16* __restrict__ v_tile_1,
     float* __restrict__ running_max, float* __restrict__ running_sum,
-    float* __restrict__ acc_out) {
+    float* __restrict__ acc_out, const uint32_t* row_masks = nullptr) {
   const int64_t hd_pairs = head_dim / 2;
   const int64_t k_group_i32_stride = 16 * hd_pairs;
 
@@ -325,7 +328,7 @@ inline void run_token_tile(
 
   amx_qk_and_softmax(m, n_tokens, head_dim, has_right, scale, q_buf, k_tile_0,
                      k_tile_1, logits_buf, running_max, running_sum, acc_out,
-                     p_bf16);
+                     p_bf16, row_masks);
 
   _tile_loadd(0, p_bf16, 64);
   const int64_t v_strip_stride = block_size * 16;
@@ -377,6 +380,229 @@ inline void store_fp32_row_normalized(float* __restrict__ dst,
   }
 }
 
+// Prefill / multi-token rows: up to 16 / group_size consecutive query tokens of
+// one request share each tile. Their Q rows fill the AMX tile (group_size heads
+// per token) and every selected K/V block is loaded once for all of them; each
+// row masks the blocks (and causal tail tokens) its own token does not attend.
+template <typename page_t>
+void qsa_sparse_attention_grouped(
+    const at::BFloat16* __restrict__ q_ptr, int64_t q_row_stride,
+    int64_t q_head_stride, const at::BFloat16* __restrict__ kc_ptr,
+    int64_t kc_block_stride, int64_t kc_head_stride,
+    const at::BFloat16* __restrict__ vc_ptr, int64_t vc_block_stride,
+    int64_t vc_head_stride, const int32_t* __restrict__ block_indices_ptr,
+    int64_t bi_row_stride, const page_t* __restrict__ bt_ptr,
+    int64_t bt_req_stride, const int32_t* __restrict__ row_req_ptr,
+    const int64_t* __restrict__ row_qpos_ptr,
+    const int64_t* __restrict__ row_seqlen_ptr,
+    at::BFloat16* __restrict__ out_ptr, int64_t out_row_stride,
+    int64_t out_head_stride, int64_t num_tokens, int64_t num_heads,
+    int64_t num_kv_heads, int64_t head_dim, int64_t num_cache_blocks,
+    int64_t block_size, int64_t max_pages, int64_t block_topk, float scale) {
+  constexpr int64_t kRatio = 4;
+  const int64_t group_size = num_heads / num_kv_heads;
+  const int64_t max_group = 16 / group_size;
+
+  // Runs of consecutive positions of one request, at most max_group long.
+  std::vector<int64_t> starts;
+  starts.reserve(num_tokens / max_group + 1);
+  for (int64_t t = 0; t < num_tokens;) {
+    starts.push_back(t);
+    int64_t n = 1;
+    while (n < max_group && t + n < num_tokens &&
+           row_req_ptr[t + n] == row_req_ptr[t] && row_req_ptr[t] >= 0 &&
+           row_qpos_ptr[t + n] == row_qpos_ptr[t] + n &&
+           row_seqlen_ptr[t + n] == row_seqlen_ptr[t]) {
+      ++n;
+    }
+    t += n;
+  }
+  starts.push_back(num_tokens);
+  const int64_t num_groups = static_cast<int64_t>(starts.size()) - 1;
+  const int64_t hd_tiles32 = head_dim / 32;
+
+  at::parallel_for(
+      0, num_groups * num_kv_heads, 1, [&](int64_t begin, int64_t end) {
+        AmxTileGuard tile_guard;
+        int32_t configured_m = -1;
+        std::vector<at::BFloat16> q_buf_vec(
+            static_cast<size_t>(hd_tiles32 * 16 * 32) + 32);
+        std::vector<int32_t> k_tile_0_vec(
+            static_cast<size_t>(head_dim / 2 * 16) + 16);
+        std::vector<int32_t> k_tile_1_vec(
+            static_cast<size_t>(head_dim / 2 * 16) + 16);
+        std::vector<float> acc_out_vec(static_cast<size_t>(16 * head_dim) + 16);
+        auto align64 = [](auto* p) {
+          uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+          return reinterpret_cast<decltype(p)>((addr + 63u) & ~uintptr_t{63});
+        };
+        at::BFloat16* q_buf = align64(q_buf_vec.data());
+        int32_t* k_tile_0 = align64(k_tile_0_vec.data());
+        int32_t* k_tile_1 = align64(k_tile_1_vec.data());
+        float* acc_out = align64(acc_out_vec.data());
+        alignas(64) float logits_buf[16 * 32];
+        alignas(64) at::BFloat16 p_bf16[16 * 32];
+        alignas(64) at::BFloat16 v_tile_0[16 * 32];
+        alignas(64) at::BFloat16 v_tile_1[16 * 32];
+        alignas(64) float running_max[16];
+        alignas(64) float running_sum[16];
+        uint32_t row_masks[16];
+        BlockLoc locs[32];
+        uint32_t
+            loc_tokens[32];  // bit i: token i of the group attends the entry
+
+        for (int64_t task = begin; task < end; ++task) {
+          const int64_t g = task / num_kv_heads;
+          const int64_t kv_head = task % num_kv_heads;
+          const int64_t t0 = starts[g];
+          const int64_t n_tok = starts[g + 1] - t0;
+          const int32_t m = static_cast<int32_t>(n_tok * group_size);
+          if (m != configured_m) {
+            configure_amx_tiles(m);
+            configured_m = m;
+          }
+          const int64_t first_q_head = kv_head * group_size;
+          for (int64_t i = 0; i < n_tok; ++i) {
+            for (int64_t h = 0; h < group_size; ++h) {
+              const int64_t r = i * group_size + h;
+              const at::BFloat16* q_src = q_ptr + (t0 + i) * q_row_stride +
+                                          (first_q_head + h) * q_head_stride;
+              for (int64_t kd = 0; kd < hd_tiles32; ++kd) {
+                _mm512_storeu_si512(q_buf + kd * m * 32 + r * 32,
+                                    _mm512_loadu_si512(q_src + kd * 32));
+              }
+              running_max[r] = -std::numeric_limits<float>::infinity();
+              running_sum[r] = 0.0f;
+            }
+          }
+          std::memset(acc_out, 0,
+                      static_cast<size_t>(m * head_dim * sizeof(float)));
+
+          const int32_t req = row_req_ptr[t0];
+          const int64_t seq_len = row_seqlen_ptr[t0];
+          if (req >= 0 && seq_len > 0) {
+            const page_t* bt_row =
+                bt_ptr + static_cast<int64_t>(req) * bt_req_stride;
+            auto locate = [&](int64_t lt, BlockLoc& loc) {
+              if (lt < 0 || lt >= seq_len) return false;
+              const int64_t lpage = lt / block_size;
+              if (lpage >= max_pages) return false;
+              const int64_t ppage = static_cast<int64_t>(bt_row[lpage]);
+              if (ppage < 0 || ppage >= num_cache_blocks) return false;
+              loc = {static_cast<int32_t>(ppage),
+                     static_cast<int32_t>(lt % block_size)};
+              return true;
+            };
+            auto set_row_masks = [&](int32_t n_cols, int32_t cols_per_entry) {
+              for (int64_t i = 0; i < n_tok; ++i) {
+                uint32_t cols = 0;
+                const uint32_t entry_mask = (1u << cols_per_entry) - 1u;
+                for (int32_t e = 0; e * cols_per_entry < n_cols; ++e) {
+                  if (loc_tokens[e] >> i & 1u)
+                    cols |= entry_mask << (e * cols_per_entry);
+                }
+                for (int64_t h = 0; h < group_size; ++h)
+                  row_masks[i * group_size + h] = cols;
+              }
+            };
+
+            // Complete blocks: merge the tokens' ascending selections.
+            const int32_t* lists[16];
+            int64_t lens[16], pos[16];
+            for (int64_t i = 0; i < n_tok; ++i) {
+              const int64_t q_pos = row_qpos_ptr[t0 + i];
+              lists[i] = block_indices_ptr + (t0 + i) * bi_row_stride;
+              lens[i] = q_pos >= 0
+                            ? std::min<int64_t>({(q_pos + 1) / kRatio,
+                                                 seq_len / kRatio, block_topk})
+                            : 0;
+              pos[i] = 0;
+            }
+            int32_t n_blk = 0;
+            for (;;) {
+              int32_t blk = std::numeric_limits<int32_t>::max();
+              for (int64_t i = 0; i < n_tok; ++i) {
+                while (pos[i] < lens[i] && lists[i][pos[i]] < 0) ++pos[i];
+                if (pos[i] < lens[i]) blk = std::min(blk, lists[i][pos[i]]);
+              }
+              if (blk == std::numeric_limits<int32_t>::max()) break;
+              uint32_t who = 0;
+              for (int64_t i = 0; i < n_tok; ++i) {
+                if (pos[i] < lens[i] && lists[i][pos[i]] == blk) {
+                  who |= 1u << i;
+                  ++pos[i];
+                }
+              }
+              const int64_t lt0 = static_cast<int64_t>(blk) * kRatio;
+              if (lt0 + kRatio - 1 >= seq_len || !locate(lt0, locs[n_blk]))
+                continue;
+              loc_tokens[n_blk++] = who;
+              if (n_blk == 8) {
+                set_row_masks(32, 4);
+                run_block4_tile(m, 8, head_dim, block_size, kc_block_stride,
+                                kc_head_stride, vc_block_stride, vc_head_stride,
+                                kv_head, scale, q_buf, kc_ptr, vc_ptr, locs,
+                                k_tile_0, k_tile_1, logits_buf, p_bf16,
+                                v_tile_0, v_tile_1, running_max, running_sum,
+                                acc_out, row_masks);
+                n_blk = 0;
+              }
+            }
+            if (n_blk > 0) {
+              set_row_masks(n_blk * 4, 4);
+              run_block4_tile(m, n_blk, head_dim, block_size, kc_block_stride,
+                              kc_head_stride, vc_block_stride, vc_head_stride,
+                              kv_head, scale, q_buf, kc_ptr, vc_ptr, locs,
+                              k_tile_0, k_tile_1, logits_buf, p_bf16, v_tile_0,
+                              v_tile_1, running_max, running_sum, acc_out,
+                              row_masks);
+            }
+
+            // Causal tails: the tokens of each row's still-open group.
+            const int64_t first_tail = (row_qpos_ptr[t0] + 1) / kRatio * kRatio;
+            const int64_t last_pos = row_qpos_ptr[t0 + n_tok - 1];
+            int32_t n_tail = 0;
+            for (int64_t lt = std::max<int64_t>(first_tail, 0); lt <= last_pos;
+                 ++lt) {
+              uint32_t who = 0;
+              for (int64_t i = 0; i < n_tok; ++i) {
+                const int64_t q_pos = row_qpos_ptr[t0 + i];
+                const int64_t tail_start = (q_pos + 1) / kRatio * kRatio;
+                const int64_t tail_end =
+                    tail_start +
+                    std::min<int64_t>((q_pos + 1) - tail_start, kRatio - 1);
+                if (lt >= tail_start && lt < tail_end) who |= 1u << i;
+              }
+              if (who == 0 || !locate(lt, locs[n_tail])) continue;
+              loc_tokens[n_tail++] = who;
+            }
+            if (n_tail > 0) {
+              set_row_masks(n_tail, 1);
+              run_token_tile(m, n_tail, head_dim, block_size, kc_block_stride,
+                             kc_head_stride, vc_block_stride, vc_head_stride,
+                             kv_head, scale, q_buf, kc_ptr, vc_ptr, locs,
+                             k_tile_0, k_tile_1, logits_buf, p_bf16, v_tile_0,
+                             v_tile_1, running_max, running_sum, acc_out,
+                             row_masks);
+            }
+          }
+
+          for (int32_t r = 0; r < m; ++r) {
+            const int64_t i = r / group_size, h = r % group_size;
+            at::BFloat16* out_r = out_ptr + (t0 + i) * out_row_stride +
+                                  (first_q_head + h) * out_head_stride;
+            if (running_sum[r] > 0.0f) {
+              store_bf16_row_normalized(out_r, acc_out + r * head_dim, head_dim,
+                                        1.0f / running_sum[r]);
+            } else {
+              std::memset(out_r, 0,
+                          static_cast<size_t>(head_dim * sizeof(at::BFloat16)));
+            }
+          }
+        }
+      });
+}
+
 template <typename page_t>
 void qsa_sparse_attention_cpu_impl(
     const at::BFloat16* __restrict__ q_ptr, int64_t q_row_stride,
@@ -417,6 +643,18 @@ void qsa_sparse_attention_cpu_impl(
                   at::TensorOptions().dtype(at::kFloat).device(at::kCPU));
     partial_out_ptr = partial_out_tensor.data_ptr<float>();
     partial_lse_ptr = partial_lse_tensor.data_ptr<float>();
+  }
+
+  if (num_splits == 1 && compress_ratio == 4 && group_size <= 8 &&
+      16 % group_size == 0) {
+    qsa_sparse_attention_grouped<page_t>(
+        q_ptr, q_row_stride, q_head_stride, kc_ptr, kc_block_stride,
+        kc_head_stride, vc_ptr, vc_block_stride, vc_head_stride,
+        block_indices_ptr, bi_row_stride, bt_ptr, bt_req_stride, row_req_ptr,
+        row_qpos_ptr, row_seqlen_ptr, out_ptr, out_row_stride, out_head_stride,
+        num_tokens, num_heads, num_kv_heads, head_dim, num_cache_blocks,
+        block_size, max_pages, block_topk, scale);
+    return;
   }
 
   const int64_t total_tasks = num_tokens * num_kv_heads * num_splits;

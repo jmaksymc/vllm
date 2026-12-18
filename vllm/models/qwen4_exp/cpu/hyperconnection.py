@@ -28,6 +28,11 @@ import torch
 from torch import nn
 
 from vllm import _cpu_ops as ops
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -63,6 +68,7 @@ class GatedResidual(nn.Module):
         config: HyperConnectionConfig,
         use_combine: bool = True,
         prefix: str = "",
+        stream_parallel: bool = False,
     ) -> None:
         super().__init__()
         self.config = config
@@ -70,6 +76,14 @@ class GatedResidual(nn.Module):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.use_combine = use_combine
+        # With one HC stream per TP rank, a rank holds only its stream of the
+        # multi-stream state and the matching slices of the HC weights; the
+        # sums over streams become all-reduces.
+        self.stream: int | None = None
+        if stream_parallel:
+            assert config.hc_per_branch_norm
+            assert get_tensor_model_parallel_world_size() == self.hc_count
+            self.stream = get_tensor_model_parallel_rank()
 
         norm_size = (
             self.hyper_hidden_size if config.hc_per_branch_norm else config.hidden_size
@@ -149,7 +163,18 @@ class GatedResidual(nn.Module):
             or self.hc_lowrank % 32
             or self.hidden_size % 16
         ):
+            if self.stream is not None:
+                raise RuntimeError(
+                    "Stream-parallel hyper-connections need the packed bf16 CPU kernels"
+                )
             return
+        if self.stream is not None:
+            cols = slice(
+                self.stream * self.hidden_size, (self.stream + 1) * self.hidden_size
+            )
+            self._stream_norm_weight = self.hc_norm.weight.data[cols].contiguous()
+            down_weight = down_weight[:, cols].contiguous()
+            up_weight = up_weight[cols].contiguous()
         self._packed_down_weight = torch.ops._C.convert_weight_packed(down_weight)
         self._packed_up_weight = torch.ops._C.convert_weight_packed(up_weight)
         # The fused op reads only the packed copies.
@@ -181,6 +206,44 @@ class GatedResidual(nn.Module):
         if block_output is None:
             combined = hidden_states
         return combined, block_input, new_injection if self.use_combine else None
+
+    def _stream_combine(
+        self,
+        hidden_states: torch.Tensor,
+        block_output: torch.Tensor,
+        injection: torch.Tensor | None,
+    ) -> torch.Tensor:
+        b = block_output.to(torch.float32)
+        if injection is not None:
+            logit = injection[:, self.stream : self.stream + 1].to(torch.float32)
+            b = b * (2.0 * torch.sigmoid(logit * (1.0 / self.hc_count)))
+        return (hidden_states.to(torch.float32) + b).to(hidden_states.dtype)
+
+    def _stream_mix(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        x = hidden_states.to(torch.float32)
+        y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.config.rms_norm_eps)
+        w = self._stream_norm_weight.to(torch.float32)
+        xn = (y + y * w).to(hidden_states.dtype)
+        # Partial sums over this rank's stream are reduced in fp32 and rounded
+        # once, as in the replicated fused op.
+        down = ops.hc_packed_linear_fp32_cpu(xn, self._packed_down_weight)
+        down = tensor_model_parallel_all_reduce(down).to(xn.dtype)
+        scaled = down[:, : self.hc_lowrank].to(torch.float32) * (1.0 / self.hc_count)
+        lowrank = (scaled * torch.sigmoid(scaled)).to(xn.dtype)
+        gate = ops.weight_packed_linear_cpu(
+            lowrank, self._packed_up_weight, self.hidden_size, None
+        )
+        term = xn.to(torch.float32) * torch.sigmoid(gate.to(torch.float32))
+        block_input = tensor_model_parallel_all_reduce(term)
+        block_input = (block_input * (1.0 / self.hc_count)).to(xn.dtype)
+        injection = (
+            down[:, self.hc_lowrank : self.hc_lowrank + self.hc_count]
+            if self.use_combine
+            else None
+        )
+        return block_input, injection
 
     def _grouped_norm(self, x: torch.Tensor) -> torch.Tensor:
         grouped = x.unflatten(-1, (self.hc_count, self.hidden_size)).to(torch.float32)
@@ -217,6 +280,8 @@ class GatedResidual(nn.Module):
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if self.stream is not None:
+            return hidden_states, *self._stream_mix(hidden_states)
         if self._packed_down_weight is not None:
             return self._fused_mix(hidden_states, None, None)
         xn = self._grouped_norm(hidden_states)
@@ -237,6 +302,11 @@ class GatedResidual(nn.Module):
         path). A missing injection applies the block output to every stream
         with unit weight.
         """
+        if self.stream is not None:
+            hidden_states = self._stream_combine(
+                hidden_states, prev_block_output, prev_injection
+            )
+            return hidden_states, *self._stream_mix(hidden_states)
         if self._packed_down_weight is not None:
             return self._fused_mix(hidden_states, prev_block_output, prev_injection)
         hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
@@ -250,6 +320,8 @@ class GatedResidual(nn.Module):
         block_output: torch.Tensor,
         injection: torch.Tensor | None,
     ) -> torch.Tensor:
+        if self.stream is not None:
+            return self._stream_combine(hidden_states, block_output, injection)
         r = hidden_states.unflatten(-1, (self.hc_count, self.hidden_size)).to(
             torch.float32
         )

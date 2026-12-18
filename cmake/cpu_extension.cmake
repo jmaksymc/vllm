@@ -603,7 +603,8 @@ if (ENABLE_X86_ISA)
         "csrc/cpu/sgl-kernels/gdn.cpp"
         "csrc/cpu/sgl-kernels/qwen_moe.cpp"
         "csrc/cpu/sgl-kernels/topk.cpp"
-        "csrc/cpu/sgl-kernels/indexer.cpp")
+        "csrc/cpu/sgl-kernels/indexer.cpp"
+        "csrc/cpu/sgl-kernels/qsa_indexer.cpp")
 
     set(VLLM_EXT_SRC_AVX512
         "csrc/cpu/sgl-kernels/fla.cpp"

@@ -173,8 +173,41 @@ class QSAIndexer(nn.Module):
             vllm_config=vllm_config,
         )
 
+    def _norm_rope(
+        self, x: torch.Tensor, norm: GemmaRMSNorm, positions: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Gemma RMSNorm + (M-)RoPE of `x [T, H, D]` as one op, or None if the
+        build or the rotary layout does not support it."""
+        rope = self.rotary_emb
+        if positions.ndim == 2 and positions.shape[0] == 1:
+            positions = positions[0]
+        if (
+            not hasattr(torch.ops._C, "qsa_indexer_norm_rope_cpu")
+            or not getattr(rope, "is_neox_style", True)
+            or x.dtype != torch.bfloat16
+            or norm.weight.dtype != torch.bfloat16
+            or (positions.ndim == 2 and not getattr(rope, "mrope_interleaved", False))
+        ):
+            return None
+        section = list(getattr(rope, "mrope_section", None) or [])
+        out = torch.empty_like(x)
+        torch.ops._C.qsa_indexer_norm_rope_cpu(
+            x,
+            norm.weight,
+            norm.variance_epsilon,
+            positions.to(torch.int64),
+            rope._match_cos_sin_cache_dtype(x),  # noqa: SLF001
+            section if positions.ndim == 2 else [],
+            rope.rotary_dim,
+            out,
+        )
+        return out
+
     def _prepare_q(self, q_raw: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         q = q_raw.reshape(-1, self.index_n_heads, self.index_head_dim)
+        fused = self._norm_rope(q, self.q_layernorm, positions)
+        if fused is not None:
+            return fused.to(self.indexer_dtype)
         q = self.q_layernorm(q.reshape(-1, self.index_head_dim)).reshape_as(q)
         return apply_qsa_rope(self.rotary_emb, positions, q).to(self.indexer_dtype)
 
@@ -184,12 +217,19 @@ class QSAIndexer(nn.Module):
         first_rope_positions: torch.Tensor,
     ) -> torch.Tensor:
         """Normalize pooled K and apply the first token's group position."""
-        keys = compressed_keys.reshape(-1, self.index_head_dim)
-        keys = self.k_layernorm(keys).reshape(-1, 1, self.index_head_dim)
         if getattr(self.rotary_emb, "mrope_section", None):
             positions = first_rope_positions.transpose(0, 1)
         else:
             positions = first_rope_positions[:, 0]
+        fused = self._norm_rope(
+            compressed_keys.reshape(-1, 1, self.index_head_dim),
+            self.k_layernorm,
+            positions,
+        )
+        if fused is not None:
+            return fused
+        keys = compressed_keys.reshape(-1, self.index_head_dim)
+        keys = self.k_layernorm(keys).reshape(-1, 1, self.index_head_dim)
         return apply_qsa_rope(self.rotary_emb, positions, keys)
 
     def _metadata(
@@ -298,21 +338,58 @@ class QSAIndexer(nn.Module):
         compressed_metadata: QSAIndexerMetadata,
         out_blocks: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Norm/rotate Q and select top-k compressed block indices."""
-        num_tokens = compressed_metadata.num_actual_tokens
+        """Norm/rotate Q and select top-k compressed block indices.
+
+        Single-row decodes and long prefill batches use the streaming top-k
+        kernel; short multi-row groups (speculative decoding) are faster with
+        the batched logits + top-k path.
+        """
+        md = compressed_metadata
+        num_tokens = md.num_actual_tokens
         q = self._prepare_q(q_raw, positions[..., :num_tokens])
-        return qsa_select_paged_blocks(
-            q,
-            self.compressed_key_cache.kv_cache,
-            compressed_metadata.block_table,
-            compressed_metadata.token_to_req,
-            compressed_metadata.logical_positions,
-            compressed_metadata.seq_lens,
-            self.token_topk,
-            self.compress_ratio,
-            out_blocks,
-            visible_blocks=compressed_metadata.visible_blocks,
+        k_cache = self.compressed_key_cache.kv_cache
+        if out_blocks is None:
+            out_blocks = torch.empty(
+                (num_tokens, self.token_topk // self.compress_ratio),
+                dtype=torch.int32,
+            )
+        num_decode = md.num_decode_tokens
+        has_kernel = (
+            hasattr(torch.ops._C, "qsa_indexer_select_cpu")
+            and torch.cpu._is_amx_tile_supported()
+            and k_cache.dtype == torch.bfloat16
+            and self.index_head_dim % 32 == 0
         )
+        for rows, streaming in (
+            (slice(0, num_decode), md.decode_query_len == 1),
+            (slice(num_decode, num_tokens), num_tokens - num_decode >= 512),
+        ):
+            if rows.start == rows.stop:
+                continue
+            if streaming and has_kernel:
+                torch.ops._C.qsa_indexer_select_cpu(
+                    q[rows],
+                    k_cache,
+                    md.block_table,
+                    md.token_to_req[rows],
+                    md.visible_blocks[rows],
+                    out_blocks.shape[1],
+                    out_blocks[rows],
+                )
+            else:
+                qsa_select_paged_blocks(
+                    q[rows],
+                    k_cache,
+                    md.block_table,
+                    md.token_to_req[rows],
+                    md.logical_positions[rows],
+                    md.seq_lens,
+                    self.token_topk,
+                    self.compress_ratio,
+                    out_blocks[rows],
+                    visible_blocks=md.visible_blocks[rows],
+                )
+        return out_blocks
 
 
 __all__ = ["QSAIndexer", "apply_qsa_rope"]

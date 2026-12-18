@@ -12,7 +12,12 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
+from vllm.distributed import (
+    get_pp_group,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -246,6 +251,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         vllm_config: VllmConfig,
         layer_type: str,
         prefix: str = "",
+        hc_stream_parallel: bool = False,
     ) -> None:
         super().__init__()
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
@@ -315,10 +321,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
         self.attn_hyper_connection = GatedResidual(
             hc_config,
             prefix=maybe_prefix(prefix, "attn_hyper_connection"),
+            stream_parallel=hc_stream_parallel,
         )
         self.mlp_hyper_connection = GatedResidual(
             hc_config,
             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
+            stream_parallel=hc_stream_parallel,
         )
 
     def forward(
@@ -346,12 +354,20 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
             if input_ids is None or query_start_loc is None or ngram_context is None:
                 raise RuntimeError("PLE inputs were not prepared")
+            stream = attn_hc.stream
+            if stream is not None:
+                own = hidden_states
+                hidden_states = tensor_model_parallel_all_gather(own, dim=-1)
             hidden_states = hidden_states + self.ple(
                 hidden_states,
                 input_ids,
                 query_start_loc,
                 ngram_context,
             )
+            if stream is not None:
+                hidden_states = hidden_states.narrow(
+                    -1, stream * own.shape[-1], own.shape[-1]
+                )
 
         # Fuse a pending combine with this HC module's mix when possible.
         if prev_block_output is not None:
@@ -462,12 +478,21 @@ class Qwen4ExpModel(nn.Module):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        # One HC stream per TP rank when they match (see GatedResidual).
+        self.hc_stream_parallel = (
+            get_tensor_model_parallel_world_size() == config.hc_count
+            and get_pp_group().world_size == 1
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and hasattr(torch.ops._C, "hc_packed_linear_fp32_cpu")
+        )
+
         def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
             layer_idx = extract_layer_index(prefix)
             return Qwen4ExpDecoderLayer(
                 vllm_config,
                 layer_type=config.layer_types[layer_idx],
                 prefix=prefix,
+                hc_stream_parallel=self.hc_stream_parallel,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -492,6 +517,7 @@ class Qwen4ExpModel(nn.Module):
                 hc_config,
                 use_combine=False,
                 prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
+                stream_parallel=self.hc_stream_parallel,
             )
         else:
             self.hyper_connection_mixer = None
@@ -530,7 +556,8 @@ class Qwen4ExpModel(nn.Module):
                 if input_ids is None:
                     raise ValueError("input_ids or inputs_embeds is required")
                 hidden_states = self.embed_input_ids(input_ids)
-            hidden_states = hidden_states.repeat(1, self.config.hc_count)
+            if not self.hc_stream_parallel:
+                hidden_states = hidden_states.repeat(1, self.config.hc_count)
         else:
             if intermediate_tensors is None:
                 raise ValueError("pipeline stage requires intermediate tensors")
@@ -571,6 +598,8 @@ class Qwen4ExpModel(nn.Module):
         else:
             multi_hidden, sample_hidden_states, _ = final_mixer.mix(hidden_states)
         if self._mtp_hidden_buffer is not None:
+            if final_mixer.stream is not None:
+                multi_hidden = tensor_model_parallel_all_gather(multi_hidden, dim=-1)
             self._mtp_hidden_buffer[: multi_hidden.shape[0]].copy_(multi_hidden)
         return sample_hidden_states
 

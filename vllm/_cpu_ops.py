@@ -1480,6 +1480,21 @@ def hc_gated_residual_mix_cpu(
     )
 
 
+if hasattr(torch.ops._C, "hc_packed_linear_fp32_cpu"):
+
+    @register_fake("_C::hc_packed_linear_fp32_cpu")
+    def hc_packed_linear_fp32_cpu_fake(
+        x: torch.Tensor, packed_weight: torch.Tensor
+    ) -> torch.Tensor:
+        return x.new_empty((x.size(0), packed_weight.size(0)), dtype=torch.float32)
+
+
+def hc_packed_linear_fp32_cpu(
+    x: torch.Tensor, packed_weight: torch.Tensor
+) -> torch.Tensor:
+    return torch.ops._C.hc_packed_linear_fp32_cpu(x, packed_weight)
+
+
 if hasattr(torch.ops._C, "qwen_moe_cpu"):
 
     @register_fake("_C::qwen_moe_cpu")
